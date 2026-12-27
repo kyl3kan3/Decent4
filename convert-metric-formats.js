@@ -114,6 +114,7 @@ async function convertMetricFormats() {
     // Rollback transaction on error
     await pool.query('ROLLBACK');
     console.error('Transaction rolled back due to error:', error);
+    throw error;
   } finally {
     // Close the database connection
     await pool.end();
