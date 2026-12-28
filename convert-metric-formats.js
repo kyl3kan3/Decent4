@@ -58,13 +58,19 @@ async function convertMetricFormats() {
     connectionString: process.env.DATABASE_URL
   });
 
+  let client;
+  let inTransaction = false;
+  let committing = false;
+  const errors = [];
   try {
-    // Start transaction
-    await pool.query('BEGIN');
+    // A transaction belongs to a single PostgreSQL session.
+    client = await pool.connect();
+    await client.query('BEGIN');
+    inTransaction = true;
     console.log('Transaction started');
     
     // Get all health metrics
-    const { rows: metrics } = await pool.query(
+    const { rows: metrics } = await client.query(
       'SELECT id, user_id, type, value, unit, date FROM health_metrics'
     );
     
@@ -86,7 +92,7 @@ async function convertMetricFormats() {
       // Check if metric type is in our mapping
       if (formatMapping[metric.type]) {
         // Update the metric type to the new format
-        await pool.query(
+        await client.query(
           'UPDATE health_metrics SET type = $1 WHERE id = $2',
           [formatMapping[metric.type], metric.id]
         );
@@ -100,7 +106,10 @@ async function convertMetricFormats() {
     }
     
     // Commit transaction
-    await pool.query('COMMIT');
+    committing = true;
+    await client.query('COMMIT');
+    committing = false;
+    inTransaction = false;
     console.log('Transaction committed');
     
     // Summary
@@ -111,21 +120,37 @@ async function convertMetricFormats() {
     console.log(`- Skipped (no mapping): ${skipped}`);
     
   } catch (error) {
-    // Rollback transaction on error
-    await pool.query('ROLLBACK');
-    console.error('Transaction rolled back due to error:', error);
-    throw error;
+    errors.push(error);
+    if (committing) console.error('Commit was not confirmed. Verify the outcome before retrying.');
+    if (inTransaction) {
+      try {
+        await client.query('ROLLBACK');
+      } catch (rollbackError) {
+        errors.push(rollbackError);
+      }
+    }
   } finally {
-    // Close the database connection
-    await pool.end();
-    console.log('Database connection closed');
+    try {
+      // Discard a failed connection, even if rollback also failed.
+      client?.release(errors.length > 0);
+    } catch (releaseError) {
+      errors.push(releaseError);
+    }
+    try {
+      await pool.end();
+      console.log('Database connection closed');
+    } catch (closeError) {
+      errors.push(closeError);
+    }
   }
-  
+
+  if (errors.length > 1) throw new AggregateError(errors, 'Multiple errors during metric conversion');
+  if (errors.length) throw errors[0];
   console.log('\nMigration completed.');
 }
 
 // Run the conversion
 convertMetricFormats().catch(err => {
   console.error('Error in conversion script:', err);
-  process.exit(1);
+  process.exitCode = 1;
 });
